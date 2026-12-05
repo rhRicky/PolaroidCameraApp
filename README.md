@@ -199,3 +199,11 @@ The app is built so its data size does not grow with use:
 Picking a photo uses `ACTION_GET_CONTENT`, which grants one-off access, so no
 gallery-read permission is requested. Cleartext traffic is restricted to the
 loopback address by `res/xml/network_security_config.xml`.
+
+## License
+
+Released into the public domain under [The Unlicense](UNLICENSE).
+
+Third-party assets bundled with this app (the Playfair Display and
+Homemade Apple web fonts in `app/src/main/assets/www/assets/fonts/`) are
+covered by their own licenses and are **not** part of the Unlicense grant.
