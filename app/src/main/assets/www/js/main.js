@@ -46,4 +46,39 @@ document.addEventListener('DOMContentLoaded', function() {
         // Initialize UI interactions
         UIController.init();
     });
+
+    // Called by MainActivity when the system camera returns a photo.
+    //
+    // The photo arrives as a short URL served by the app's own loopback HTTP
+    // server, NOT as an inline base64 string: a camera photo is ~0.5-1 MB and
+    // pushing that through the JavaScript bridge overruns its size limit, which
+    // made the import fail. Fetching it here is same-origin, so the canvas is
+    // not tainted and toDataURL() keeps working.
+    window.onSystemCameraPhoto = function(photoUrl) {
+        if (!photoUrl) return;
+
+        fetch(photoUrl, { cache: 'no-store' })
+            .then(function (res) {
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                return res.blob();
+            })
+            .then(function (blob) {
+                return new Promise(function (resolve, reject) {
+                    var reader = new FileReader();
+                    reader.onload = function () { resolve(reader.result); };
+                    reader.onerror = function () { reject(reader.error); };
+                    reader.readAsDataURL(blob);
+                });
+            })
+            .then(function (dataURL) {
+                // Build the Polaroid exactly the same way as for an uploaded photo
+                PolaroidCore.createPolaroidPhoto(dataURL);
+            })
+            .catch(function (err) {
+                console.error("Could not load the photo from the camera:", err);
+                if (window.AndroidBridge && window.AndroidBridge.toast) {
+                    window.AndroidBridge.toast('Could not import the photo from the camera');
+                }
+            });
+    };
 });

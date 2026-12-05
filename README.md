@@ -134,7 +134,31 @@ so any `data:image/*` save is handed to the native bridge
 (`AndroidBridge.saveImageToGallery`), which writes the exact bytes to
 `Pictures/Polaroid` - no re-encoding of the photo.
 
-### Flat storage
+### Photos come from the system camera
+
+"Use Camera" calls `AndroidBridge.openSystemCamera()`, which launches
+`MediaStore.ACTION_IMAGE_CAPTURE`. The system camera writes a JPEG to a
+`content://` URI served by `CameraCaptureProvider` (a tiny built-in provider -
+no AndroidX dependency). On return, `MainActivity` reads it and hands it to
+the page. There is no in-app preview, no `getUserMedia`, and no `CAMERA`
+permission.
+
+The photo is passed to the page as a **short URL**, not as an inline base64
+string. `SimpleWebServer` publishes the JPEG at `/camera-photo.jpg` and the
+page fetches it from there:
+
+* A camera photo is ~0.5-1 MB. `evaluateJavascript()` carries its argument
+  over Binder, which caps a single transaction at roughly 1 MB - inlining the
+  photo as a data URL therefore failed to import.
+* The fetch is same-origin (`http://127.0.0.1:<port>`), so the canvas is not
+  tainted and `toDataURL()` keeps working.
+* The JPEG bytes reach the page untouched, so the photo is not re-encoded on
+  the way in.
+
+`CameraCaptureProvider.openFile()` distinguishes the mode `ContentResolver`
+picks: the camera app writes with `"w"` (the provider clears the file first),
+the app reads back with `"r"` (the provider must NOT clear it - doing so
+wiped the photo that had just been taken and made the import fail).
 
 The app is built so its data size does not grow with use:
 

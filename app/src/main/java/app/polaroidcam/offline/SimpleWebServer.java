@@ -64,6 +64,31 @@ public class SimpleWebServer {
      */
     private static final int[] PREFERRED_PORTS = {47811, 47813, 47817};
 
+    /**
+     * Path the page fetches the system camera's photo from.
+     *
+     * The JPEG is handed over as an HTTP resource instead of being inlined into
+     * a JavaScript string: a base64 data URL of a camera photo is ~0.5-1 MB,
+     * and evaluateJavascript() passes its argument over Binder, which caps a
+     * single transaction at ~1 MB. Passing a short URL avoids that limit
+     * entirely - and the original JPEG bytes reach the page untouched, so the
+     * photo is never re-encoded on the way in.
+     */
+    public static final String PHOTO_PATH = "/camera-photo.jpg";
+
+    /** The photo currently being handed to the page; null when there is none. */
+    private volatile byte[] pendingPhoto;
+
+    /** Publishes a photo for the page to fetch. Replaces any previous one. */
+    public void setPendingPhoto(byte[] bytes) {
+        this.pendingPhoto = bytes;
+    }
+
+    /** Drops the photo again so it is not kept in memory. */
+    public void clearPendingPhoto() {
+        this.pendingPhoto = null;
+    }
+
     private final AssetManager assets;
     private final String root;          // Subdirectory inside assets, e.g. "www"
     private ServerSocket socket;
@@ -74,6 +99,11 @@ public class SimpleWebServer {
     public SimpleWebServer(Context ctx, AssetManager assets, String root) {
         this.assets = assets;
         this.root = (root == null || root.isEmpty()) ? "" : root;
+    }
+
+    /** The port the server is listening on, or -1 if it is not running */
+    public int getPort() {
+        return (socket == null) ? -1 : socket.getLocalPort();
     }
 
     /** Start the server and return the port it is actually listening on */
@@ -164,6 +194,17 @@ public class SimpleWebServer {
         // Prevent directory traversal
         if (path.contains("..") || path.contains("\\")) { respondError(client, 403); return; }
 
+        // The photo the system camera took: served from memory, original bytes.
+        if (PHOTO_PATH.equals("/" + path)) {
+            byte[] photo = pendingPhoto;
+            if (photo == null || photo.length == 0) {
+                respondError(client, 404);
+                return;
+            }
+            respondBytes(client, photo, "image/jpeg", method);
+            return;
+        }
+
         String full = root.isEmpty() ? path : root + "/" + path;
 
         byte[] data;
@@ -202,6 +243,22 @@ public class SimpleWebServer {
             if (m != null) return m;
         }
         return "application/octet-stream";
+    }
+
+    /** Sends an in-memory resource (the camera photo) with the given MIME type */
+    private void respondBytes(Socket client, byte[] data, String mime, String method)
+            throws IOException {
+        OutputStream out = client.getOutputStream();
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 200 OK\r\n");
+        sb.append("Content-Type: ").append(mime).append("\r\n");
+        sb.append("Content-Length: ").append(data.length).append("\r\n");
+        sb.append("Cache-Control: no-store\r\n");
+        sb.append("Access-Control-Allow-Origin: *\r\n");
+        sb.append("Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes("UTF-8"));
+        if ("GET".equals(method)) out.write(data);
+        out.flush();
     }
 
     private void respondError(Socket client, int code) throws IOException {

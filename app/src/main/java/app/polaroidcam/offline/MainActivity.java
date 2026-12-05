@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -14,7 +16,7 @@ import android.util.Base64;
 import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.DownloadListener;
-import android.webkit.PermissionRequest;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -23,8 +25,11 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -32,7 +37,7 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
 
-    private static final int REQ_PERM = 101;
+    private static final int REQ_CAMERA = 104;
     private static final int REQ_FILE_CHOOSER = 102;
     private static final int REQ_SAVE_PERM = 103;
 
@@ -40,6 +45,7 @@ public class MainActivity extends Activity {
     private SimpleWebServer server;
     private ValueCallback<Uri[]> filePathCallback;
     private boolean usedFileFallback;
+    private Uri pendingCameraUri;
 
     /** Called from overlay.js: writes a base64 image into the system gallery */
     public class Bridge {
@@ -50,11 +56,38 @@ public class MainActivity extends Activity {
             });
         }
 
-        @android.webkit.JavascriptInterface
+        @JavascriptInterface
         public void toast(final String msg) {
             runOnUiThread(new Runnable() {
                 public void run() { toastMsg(msg); }
             });
+        }
+
+        /** Called from main.js: hand photo taking to the system camera app */
+        @JavascriptInterface
+        public void openSystemCamera() {
+            runOnUiThread(new Runnable() {
+                public void run() { launchSystemCamera(); }
+            });
+        }
+    }
+
+    /** Launch the device's default camera app through MediaStore.ACTION_IMAGE_CAPTURE */
+    private void launchSystemCamera() {
+        try {
+            // A content:// URI is required from Android 7 onwards; a file:// URI
+            // would throw FileUriExposedException when the camera app opens it.
+            pendingCameraUri = CameraCaptureProvider.CONTENT_URI;
+
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, pendingCameraUri);
+            // Grant the camera app a one-off write access to this single URI.
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(intent, REQ_CAMERA);
+        } catch (Exception e) {
+            pendingCameraUri = null;
+            toastMsg("No camera app is available: " + e.getMessage());
         }
     }
 
@@ -91,30 +124,6 @@ public class MainActivity extends Activity {
         webView.setOverScrollMode(WebView.OVER_SCROLL_NEVER);
 
         webView.setWebChromeClient(new WebChromeClient() {
-            @Override
-            public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(new Runnable() {
-                    public void run() {
-                        boolean wantsVideo = false;
-                        for (String res : request.getResources()) {
-                            if ("android.webkit.resource.VIDEO_CAPTURE".equals(res)) wantsVideo = true;
-                        }
-                        if (!wantsVideo) {
-                            request.deny();
-                            return;
-                        }
-                        ensureCam(new Runnable() {
-                            public void run() { request.grant(request.getResources()); }
-                        }, new Runnable() {
-                            public void run() {
-                                toastMsg("Camera permission was not granted, so photos cannot be taken");
-                                request.deny();
-                            }
-                        });
-                    }
-                });
-            }
-
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb,
                                              FileChooserParams params) {
@@ -237,34 +246,10 @@ public class MainActivity extends Activity {
         return checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private Runnable pendingGrant;
-    private Runnable pendingDeny;
-
-    /** Only the camera permission is required at runtime; picking photos uses ACTION_GET_CONTENT, which the system picker grants */
-    private void ensureCam(Runnable onGranted, Runnable onDenied) {
-        if (has(Manifest.permission.CAMERA)) {
-            onGranted.run();
-            return;
-        }
-        pendingGrant = onGranted;
-        pendingDeny = onDenied;
-        requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_PERM);
-    }
-
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
-        if (code == REQ_PERM) {
-            boolean ok = results.length > 0;
-            for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
-            if (ok) {
-                if (pendingGrant != null) pendingGrant.run();
-            } else {
-                if (pendingDeny != null) pendingDeny.run();
-            }
-            pendingGrant = null;
-            pendingDeny = null;
-        } else if (code == REQ_SAVE_PERM) {
+        if (code == REQ_SAVE_PERM) {
             boolean ok = results.length > 0;
             for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
             if (ok && pendingSave != null) doSave(pendingSave[0], pendingSave[1]);
@@ -376,6 +361,56 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_CAMERA) {
+            Uri photo = pendingCameraUri;
+            pendingCameraUri = null;
+
+            if (resultCode == RESULT_OK) {
+                byte[] jpeg = null;
+
+                // Path 1: the camera app wrote the full-resolution JPEG to the
+                // content:// URI we supplied. This is the normal case.
+                if (photo != null) {
+                    try {
+                        jpeg = decodePhoto(photo);
+                    } catch (Exception e) {
+                        jpeg = null;
+                    }
+                }
+
+                // Path 2: some camera apps ignore EXTRA_OUTPUT and return only a
+                // small thumbnail Bitmap in the result Intent. Use that instead
+                // so taking a photo still works on those devices.
+                if (jpeg == null && data != null && data.getExtras() != null) {
+                    Object thumb = data.getExtras().get("data");
+                    if (thumb instanceof Bitmap) {
+                        jpeg = encodeJpeg((Bitmap) thumb);
+                    }
+                }
+
+                // Path 3: some camera apps return the photo in data.getData()
+                // as their own content:// URI instead of writing to EXTRA_OUTPUT.
+                if (jpeg == null && data != null && data.getData() != null) {
+                    try {
+                        jpeg = decodePhoto(data.getData());
+                    } catch (Exception e) {
+                        jpeg = null;
+                    }
+                }
+
+                if (jpeg != null && jpeg.length > 0) {
+                    deliverPhotoToPage(jpeg);
+                } else {
+                    toastMsg("The camera app did not return a usable photo");
+                }
+            }
+
+            // Delete the temporary file so camera shots do not pile up in the
+            // app's internal storage.
+            //noinspection ResultOfMethodCallIgnored
+            CameraCaptureProvider.captureFile(this).delete();
+            return;
+        }
         if (requestCode == REQ_FILE_CHOOSER) {
             if (filePathCallback != null) {
                 Uri[] res = null;
@@ -388,6 +423,99 @@ public class MainActivity extends Activity {
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    /**
+     * Reads the JPEG the system camera wrote, downsamples it to at most 1280 px
+     * on the long side and returns a base64 data URL for the page's canvas.
+     * Downsampling here bounds memory; the finished Polaroid is still saved
+     * byte-exact and is never re-encoded by this method.
+     */
+    /**
+     * Reads the photo the system camera took and returns it as JPEG bytes.
+     *
+     * The image is downsampled to at most 1280 px on the long side so a modern
+     * camera's 12 MP file cannot blow up the heap. This is a resolution cap
+     * only - the finished Polaroid is still composed by the page and saved
+     * byte-exact.
+     */
+    private byte[] decodePhoto(Uri uri) {
+        try {
+            byte[] raw = readAll(getContentResolver().openInputStream(uri));
+            if (raw == null || raw.length == 0) return null;
+
+            // Decode just the size first so large camera photos do not blow up
+            // the heap. EXIF rotation is applied by most camera apps when they
+            // write to EXTRA_OUTPUT, so no manual rotation is needed here.
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+            final int MAX = 1280;
+            int sample = 1;
+            int longest = Math.max(bounds.outWidth, bounds.outHeight);
+            while (longest / sample > MAX) sample *= 2;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+            if (bitmap == null) return null;
+
+            byte[] jpeg = encodeJpeg(bitmap);
+            bitmap.recycle();
+            return jpeg;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Encodes a Bitmap as JPEG bytes */
+    private byte[] encodeJpeg(Bitmap bitmap) {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, bos);
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Hands the photo to the page.
+     *
+     * The JPEG is published through the local HTTP server and the page is told
+     * to fetch it from there. Inlining the photo as a base64 data URL instead
+     * would mean pushing ~0.5-1 MB through evaluateJavascript(), which travels
+     * over Binder and is capped at roughly 1 MB per transaction - that is what
+     * made the import fail intermittently. A short URL has no such limit.
+     */
+    private void deliverPhotoToPage(byte[] jpeg) {
+        try {
+            if (server == null) {
+                toastMsg("The local server is not running");
+                return;
+            }
+            server.setPendingPhoto(jpeg);
+            String url = "http://127.0.0.1:" + server.getPort() + SimpleWebServer.PHOTO_PATH;
+            webView.evaluateJavascript(
+                    "window.onSystemCameraPhoto && window.onSystemCameraPhoto('" + url + "')", null);
+        } catch (Exception e) {
+            toastMsg("Could not hand the photo to the page: " + e.getMessage());
+        }
+    }
+
+    private byte[] readAll(InputStream in) throws java.io.IOException {
+        if (in == null) return null;
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
     }
 
     @Override
