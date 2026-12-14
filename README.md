@@ -87,6 +87,8 @@ KB larger. `npm install` once to get the smallest build.
 │       ├── AndroidManifest.xml          no package attribute (namespace is here)
 │       ├── java/app/polaroidcam/offline/
 │       │   ├── MainActivity.java        WebView host, permissions, gallery save
+│       │   ├── OneShotLocation.java     one position per shot
+│       │   ├── PhotoGps.java            Exif GPS spliced in, no re-encode
 │       │   └── SimpleWebServer.java     read-only loopback HTTP server
 │       ├── assets/www/                  the web app (English, READABLE)
 │       │   ├── index.html, style.css
@@ -143,6 +145,24 @@ no AndroidX dependency). On return, `MainActivity` reads it and hands it to
 the page. There is no in-app preview, no `getUserMedia`, and no `CAMERA`
 permission.
 
+### Photo location
+
+One position is fetched per shot and written into the photo's metadata:
+
+* `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` are declared. The app
+  checks them on every launch and asks when either is missing; refusing it
+  changes nothing else - photos are taken and saved normally, just without
+  coordinates. No `<uses-feature>` is declared, so the app stays installable
+  on devices without a location provider.
+* `OneShotLocation` starts when the camera app opens (so the fix has the whole
+  time the camera is on screen to arrive), falls back to a last-known position
+  younger than 10 minutes, stops the listener when the photo comes back and is
+  never used in between - nothing is tracked in the background.
+* `PhotoGps` splices the position into the bytes: APP1/`Exif` on the JPEG, an
+  `eXIf` chunk on the PNG the page composes, so the saved Polaroid keeps the
+  coordinates. No decode, no re-encode, no re-compression - the pixels are
+  copied verbatim.
+
 The photo is passed to the page as a **short URL**, not as an inline base64
 string. `SimpleWebServer` publishes the JPEG at `/camera-photo.jpg` and the
 page fetches it from there:
@@ -191,9 +211,9 @@ The app is built so its data size does not grow with use:
 
 | Permission | Purpose |
 |---|---|
-| `CAMERA` | page capture via getUserMedia |
 | `INTERNET` | loopback server only (127.0.0.1) |
 | `VIBRATE` | feedback during the print animation |
+| `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` | one position per shot in the photo's Exif |
 | `WRITE_EXTERNAL_STORAGE` | gallery save, `maxSdkVersion="28"` only |
 
 Picking a photo uses `ACTION_GET_CONTENT`, which grants one-off access, so no

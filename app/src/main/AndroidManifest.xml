@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    android:versionCode="2"
-    android:versionName="2.0">
+    android:versionCode="3"
+    android:versionName="3.0">
 
     <!-- The system camera app takes photos; this app no longer needs camera
          access itself and does not declare any camera permission. -->
@@ -12,6 +12,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Vibration feedback while capturing -->
     <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Location is used for one single fix per shot, stamped into the photo's
+         EXIF metadata. It is asked for on every launch; when it is refused the
+         app keeps working and simply saves photos without coordinates, so no
+         <uses-feature> is declared (devices without a location provider can
+         still install the app). -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <!-- The camera itself is provided by a separate system app. Declaring no
          camera feature keeps the app installable on devices without one. -->

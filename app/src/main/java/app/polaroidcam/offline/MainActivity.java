@@ -40,12 +40,22 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 104;
     private static final int REQ_FILE_CHOOSER = 102;
     private static final int REQ_SAVE_PERM = 103;
+    private static final int REQ_LOCATION_PERM = 105;
 
     private WebView webView;
     private SimpleWebServer server;
     private ValueCallback<Uri[]> filePathCallback;
     private boolean usedFileFallback;
     private Uri pendingCameraUri;
+
+    /** One position per shot; see OneShotLocation. */
+    private OneShotLocation location;
+
+    /** Position belonging to the current photo (already stamped into its bytes). */
+    private boolean hasFix;
+    private double fixLat;
+    private double fixLon;
+    private long fixTime;
 
     /** Called from overlay.js: writes a base64 image into the system gallery */
     public class Bridge {
@@ -75,6 +85,14 @@ public class MainActivity extends Activity {
     /** Launch the device's default camera app through MediaStore.ACTION_IMAGE_CAPTURE */
     private void launchSystemCamera() {
         try {
+            // Drop the coordinates of the previous photo: a shot must never be
+            // stamped with the place of the shot before it.
+            hasFix = false;
+            // Start looking for a position now, so the fix has the whole time
+            // the camera app is open to arrive. Without permission this is a
+            // no-op and the photo is simply saved without coordinates.
+            if (location != null) location.start();
+
             // A content:// URI is required from Android 7 onwards; a file:// URI
             // would throw FileUriExposedException when the camera app opens it.
             pendingCameraUri = CameraCaptureProvider.CONTENT_URI;
@@ -95,6 +113,13 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        // Location exists for a single purpose: stamping one position into the
+        // metadata of each photo. It is checked on every launch and the system
+        // is asked whenever it is missing. Refusing changes nothing else - the
+        // camera works and photos are saved, only without coordinates.
+        location = new OneShotLocation(this);
+        requestLocationPermission();
 
         webView = new WebView(this);
         setContentView(webView);
@@ -246,9 +271,25 @@ public class MainActivity extends Activity {
         return checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** Asks for the location permission whenever it is missing; ignoring it is fine. */
+    private void requestLocationPermission() {
+        if (location == null || location.canLocate()) return;
+        requestPermissions(new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOCATION_PERM);
+    }
+
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
+        if (code == REQ_LOCATION_PERM) {
+            if (location != null && location.canLocate()) {
+                toastMsg("Location on - new photos will carry their coordinates");
+            } else {
+                toastMsg("Location off - photos will be saved without coordinates");
+            }
+            return;
+        }
         if (code == REQ_SAVE_PERM) {
             boolean ok = results.length > 0;
             for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
@@ -286,6 +327,9 @@ public class MainActivity extends Activity {
      */
     private void saveBytes(byte[] bytes, String fileName, String mime) {
         try {
+            // Coordinates for this shot, if any, are spliced into the metadata
+            // here - the image bytes themselves stay exactly as delivered.
+            byte[] payload = stampLocation(bytes, mime);
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
@@ -296,7 +340,7 @@ public class MainActivity extends Activity {
                 if (uri == null) throw new IllegalStateException("Could not create the gallery entry");
                 OutputStream os = getContentResolver().openOutputStream(uri);
                 if (os == null) throw new IllegalStateException("Could not open the gallery entry");
-                os.write(bytes);          // byte-exact copy, no re-encoding
+                os.write(payload);         // byte-exact copy, no re-encoding
                 os.flush();
                 os.close();
                 cv.clear();
@@ -308,12 +352,12 @@ public class MainActivity extends Activity {
                 if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("Could not create the directory");
                 File out = new File(dir, fileName);
                 FileOutputStream fos = new FileOutputStream(out);
-                fos.write(bytes);         // byte-exact copy, no re-encoding
+                fos.write(payload);        // byte-exact copy, no re-encoding
                 fos.flush();
                 fos.close();
                 sendBroadcast(new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(out)));
             }
-            toastMsg("Saved to gallery: Pictures/Polaroid");
+            toastMsg("Saved to gallery: Pictures/Polaroid" + (hasFix ? " (with coordinates)" : ""));
         } catch (Exception e) {
             toastMsg("Save failed:" + e.getMessage());
         }
@@ -364,6 +408,10 @@ public class MainActivity extends Activity {
         if (requestCode == REQ_CAMERA) {
             Uri photo = pendingCameraUri;
             pendingCameraUri = null;
+
+            // One position for this shot, or none. Runs even when the user
+            // backed out of the camera so the listener is always removed again.
+            applyShotLocation();
 
             if (resultCode == RESULT_OK) {
                 byte[] jpeg = null;
@@ -432,6 +480,36 @@ public class MainActivity extends Activity {
      * byte-exact and is never re-encoded by this method.
      */
     /**
+     * Picks up the position collected for the shot that just came back.
+     *
+     * The values are kept for the rest of the shot's lifetime: the page composes
+     * its Polaroid a moment later and the coordinates are written again into the
+     * finished file on save. When nothing usable arrived the photo is delivered
+     * without coordinates instead of being held back.
+     */
+    private void applyShotLocation() {
+        if (location == null) return;
+        double[] fix = location.take();
+        if (fix == null) {
+            hasFix = false;
+            return;
+        }
+        fixLat = fix[0];
+        fixLon = fix[1];
+        fixTime = (long) fix[2];
+        hasFix = true;
+    }
+
+    /**
+     * Adds the shot's coordinates to the image metadata, leaving the pixels
+     * completely untouched (no decode, no re-encode - see PhotoGps).
+     */
+    private byte[] stampLocation(byte[] image, String mime) {
+        if (!hasFix || image == null || image.length == 0) return image;
+        return PhotoGps.withLocation(image, mime, fixLat, fixLon, fixTime);
+    }
+
+    /**
      * Reads the photo the system camera took and returns it as JPEG bytes.
      *
      * The image is downsampled to at most 1280 px on the long side so a modern
@@ -496,7 +574,10 @@ public class MainActivity extends Activity {
                 toastMsg("The local server is not running");
                 return;
             }
-            server.setPendingPhoto(jpeg);
+            // Coordinates are spliced into the JPEG on the way to the page, so
+            // even a long-press save of the preview keeps them. The bytes are
+            // copied verbatim, nothing is re-encoded.
+            server.setPendingPhoto(stampLocation(jpeg, "image/jpeg"));
             String url = "http://127.0.0.1:" + server.getPort() + SimpleWebServer.PHOTO_PATH;
             webView.evaluateJavascript(
                     "window.onSystemCameraPhoto && window.onSystemCameraPhoto('" + url + "')", null);
@@ -546,6 +627,8 @@ public class MainActivity extends Activity {
             webView = null;
         }
         if (server != null) server.stop();
+        // No reason to keep listening for a position once the app is gone.
+        if (location != null) location.stop();
         // One-time sweep of anything older builds may have left on disk.
         purgeLegacyFiles();
         super.onDestroy();
